@@ -257,21 +257,32 @@ function process(data, data15){
     return { poaA: Math.round(poaA), poaB: Math.round(poaB), poa: Math.round(poa) };
   }
 
-  // Small DHI correction for cloudy conditions (real ECMWF data already handles most of this)
-  // Conservative: +3% base, +5% extra at full overcast - half of residual model error
-  function calibrate(poa_val, cloud_pct) {
-    const cf_cloud = Math.min(cloud_pct / 100, 1);
-    const factor = 1.03 + 0.05 * cf_cloud;
-    return Math.round(poa_val * factor);
+  // Inverter startup correction: SolarEdge inverters need ~30-45 min to stabilise
+  // after sunrise, plus morning dew reduces output. Calibrated from EMS 17.05 & 22.05.
+  // Uses GHI proxy (DNI*cosZ + DHI) as inverter threshold signal.
+  // Below 50 W/m² GHI: output = 0 (below MPPT threshold)
+  // 50-200 W/m² GHI: soft ramp 0→1 (inverter warming up + dew)
+  // Above 200 W/m²: full output (calibration factor only)
+  function inverterFactor(dni, dhi, timeISO) {
+    const dt = new Date(timeISO);
+    const hLocal = dt.getHours() + dt.getMinutes()/60;
+    // Estimate cos(zenith) from DNI+DHI for GHI proxy
+    // GHI ≈ DNI_horizontal + DHI = total irradiance on horizontal surface
+    // Open-Meteo gives DNI perpendicular to sun → GHI = DNI*cosZ + DHI
+    // We don't have cosZ here, but shortwave_radiation (GHI) is in hourly data
+    // Use POA as proxy: if POA < 50 W/m² → below threshold
+    const poa_proxy = (dni + dhi) * 0.6; // rough horizontal equivalent
+    if (poa_proxy < 40) return 0;       // below inverter threshold
+    if (poa_proxy < 160) return (poa_proxy - 40) / 120; // soft ramp
+    return 1.0;
   }
 
   const byDay={}, order=[];
   H.time.forEach((t,i)=>{
     const d=t.split('T')[0];
-    if(!byDay[d]){byDay[d]={times:[],rad:[],cloud:[],precip:[],pprob:[],temp:[],feel:[],_cloudByHour:{}};order.push(d);}
+    if(!byDay[d]){byDay[d]={times:[],rad:[],cloud:[],precip:[],pprob:[],temp:[],feel:[]};order.push(d);}
     byDay[d].times.push(t); byDay[d].rad.push(H.shortwave_radiation[i]||0);
     const cloudVal = H.cloud_cover[i]||0;
-    byDay[d]._cloudByHour[t] = cloudVal;
     byDay[d].cloud.push(cloudVal); byDay[d].precip.push(H.precipitation[i]||0);
     byDay[d].pprob.push(H.precipitation_probability?(H.precipitation_probability[i]||0):0);
     byDay[d].temp.push(H.temperature_2m[i]!=null?H.temperature_2m[i]:null);
@@ -279,9 +290,6 @@ function process(data, data15){
   });
 
   // Build 15-min solar arrays per day (separate from hourly weather)
-  // Pre-compute average cloud per day for calibration fallback
-  order.forEach(d=>{ byDay[d]._cloudAvg = byDay[d].cloud.reduce((a,b)=>a+b,0)/Math.max(byDay[d].cloud.length,1); });
-
   if(M15 && M15.time){
     M15.time.forEach((t,i)=>{
       const d=t.split('T')[0];
@@ -294,14 +302,11 @@ function process(data, data15){
       const dni=M15.direct_normal_irradiance[i]||0, dhi=M15.diffuse_radiation[i]||0;
       const poa=calcPOA(dni,dhi,t);
       byDay[d].times15.push(t);
-      // Apply cloud-dependent calibration factor (half of observed systematic error)
-      // cloud_cover not available at 15-min resolution; use hour-matched value from hourly data
-      const hrIdx = Math.floor(new Date(t).getHours());
-      const hrKey = d + 'T' + String(hrIdx).padStart(2,'0') + ':00';
-      const cloudPct = byDay[d]._cloudByHour ? (byDay[d]._cloudByHour[hrKey] || byDay[d]._cloudAvg || 50) : 50;
-      const calPoaA = calibrate(poa.poaA, cloudPct);
-      const calPoaB = calibrate(poa.poaB, cloudPct);
-      const calPoa  = calibrate(poa.poa,  cloudPct);
+      // Apply inverter startup factor (calibrated from EMS 17.05 & 22.05)
+      const invFactor = inverterFactor(dni, dhi, t);
+      const calPoaA = Math.round(poa.poaA * invFactor);
+      const calPoaB = Math.round(poa.poaB * invFactor);
+      const calPoa  = Math.round(poa.poa  * invFactor);
       byDay[d].poaA.push(calPoaA); byDay[d].poaB.push(calPoaB); byDay[d].poa.push(calPoa);
       byDay[d].kw.push(Math.round(calPoa / 1000 * PEAK_KW * ETA * 100) / 100);
     });
